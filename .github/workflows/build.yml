@@ -17,7 +17,7 @@ jobs:
           ref: main
 
       - name: Configure
-        run: cmake -B build -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        run: cmake -B build -A x64 "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
 
       - name: Compile
         run: cmake --build build --config Release
