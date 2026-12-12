@@ -1,3 +1,4 @@
+
 name: build
 
 on: [push, workflow_dispatch]
@@ -12,8 +13,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-  with:
-    ref: main
+        with:
+          ref: main
 
       - name: Configure
         run: cmake -B build -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
