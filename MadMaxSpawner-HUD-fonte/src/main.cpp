@@ -1,0 +1,412 @@
+// MadMax Spawner - HUD novo. Lógica de jogo reconstruída do mm_spawner.asi 0.1 (ImmortanWork).
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <intrin.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+#include "MinHook.h"
+#include "imgui.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_win32.h"
+#include "entities.h"
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+// ───────────── endereços do jogo ─────────────
+static bool g_gog = false;
+static uintptr_t A(uintptr_t gog, uintptr_t steam) { return g_gog ? gog : steam; }
+template <class F> static F Fn(uintptr_t gog, uintptr_t steam) { return reinterpret_cast<F>(A(gog, steam)); }
+static void* Deref(uintptr_t p) { return *reinterpret_cast<void**>(p); }
+
+struct Request { std::string name; float dist, height, side; };
+static std::mutex g_lock;
+static std::deque<Request> g_queue;
+static bool g_open = false;
+
+// roda SOMENTE na thread do jogo
+static void SpawnNow(const Request& r) {
+    auto getMgr = Fn<void*(*)(void*)>(0x1400fbd30, 0x141c91250);
+    void* mgr = Deref(A(0x141711b38, 0x1417f5338));
+    if (!mgr || !getMgr(mgr)) return;
+    uint32_t tmp = 0;
+    uint32_t id = *Fn<uint32_t*(*)(uint32_t*)>(0x1405099d0, 0x14212b750)(&tmp);
+    void* obj = ::operator new(0x98);
+    Fn<void(*)(void*)>(0x1402e19d0, 0x141eb2410)(obj);
+    auto b = static_cast<uint8_t*>(obj);
+    *reinterpret_cast<uint32_t*>(b) = id;
+    *reinterpret_cast<uint32_t*>(b + 4) = id;
+    *reinterpret_cast<float*>(b + 8) = 90000.0f;
+    b[0x4c] = 2;
+    std::string res = r.name + ".ee";
+    Fn<void(*)(void*, const char*)>(0x140548c60, 0x142171820)(obj, res.c_str());
+
+    alignas(16) float m[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    auto player = static_cast<uint8_t*>(getMgr(mgr)) + 8;
+    auto vt = *reinterpret_cast<void***>(player);
+    reinterpret_cast<void(*)(void*, float*)>(vt[0xb0 / 8])(player, m);
+    alignas(16) float q[4] = {};
+    Fn<void(*)(float*, float*)>(0x1409f4470, 0x1429c91a0)(q, m);
+    alignas(16) float in[4] = {r.side, r.height, -r.dist, 0}, out[4] = {};
+    Fn<void(*)(float*, float*, float*)>(0x1409e1ba0, 0x1429b5340)(q, out, in);
+    for (int i = 0; i < 3; i++) m[12 + i] += out[i];
+    m[15] = 1.0f;
+    static_cast<uint8_t*>(Deref(A(0x14171b678, 0x1417fee78)))[0x188] = 0;
+    Fn<void(*)(void*, float*)>(0x140562eb0, 0x14218d5b0)(obj, m);
+    Fn<void(*)(void*)>(0x1402e2320, 0x141eb2e10)(obj);
+    ::operator delete(obj);
+}
+
+// trava/libera câmera, controle e cursor do jogo
+static void ApplyGameInput(bool open) {
+    auto in = static_cast<uint8_t*>(Deref(A(0x141711708, 0x1417f4ef0)));
+    if (in) in[g_gog ? 0xf0 : 0x120] = !open;
+    auto mouse = static_cast<uint8_t*>(Deref(A(0x1417116d0, 0x1417f4ec8)));
+    if (!mouse) return;
+    int want = open ? 0 : -1;
+    int& cur = *reinterpret_cast<int*>(mouse + 0x1ec);
+    if (cur != want) {
+        cur = want;
+        HWND w = *reinterpret_cast<HWND*>(A(0x1416e9bf0, 0x1417cb6e0) + 8);
+        PostMessageA(w, WM_SETCURSOR, (WPARAM)w, 1);
+    }
+}
+
+using TickFn = void(*)(void*, void*, void*, void*);
+static TickFn oTick;
+static void hkTick(void* a, void* b, void* c, void* d) {
+    oTick(a, b, c, d);
+    static bool applied = false;
+    if (applied != g_open) { applied = g_open; ApplyGameInput(applied); }
+    Request r; bool has = false;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        if (!g_queue.empty()) { r = g_queue.front(); g_queue.pop_front(); has = true; }
+    }
+    if (has) SpawnNow(r);   // 1 por tick: evita travadas
+}
+
+static void Patch(uintptr_t addr, uint8_t value, int count) {
+    DWORD old;
+    VirtualProtect((void*)addr, count, PAGE_EXECUTE_READWRITE, &old);
+    memset((void*)addr, value, count);
+    VirtualProtect((void*)addr, count, old, &old);
+}
+
+static void InitGame() {
+    void* target = (void*)A(0x1403b0840, 0x141fa5a10);
+    if (MH_CreateHook(target, (void*)&hkTick, (void**)&oTick) == MH_OK) MH_EnableHook(target);
+    Patch(A(0x1403db400, 0x141fd4d0c), 0xFF, 1);
+    Patch(A(0x1403db402, 0x141fd4d0e), 0xFF, 1);
+    Patch(A(0x1405cd1c5, 0x142203aeb), 0x90, 7);
+}
+
+// Steam: o executável só é descompactado depois; espera a chamada certa
+using StartupFn = void(WINAPI*)(LPSTARTUPINFOW, uintptr_t);
+static StartupFn oStartup;
+static void WINAPI hkStartup(LPSTARTUPINFOW si, uintptr_t rdx) {
+    static bool done = false;
+    const uintptr_t mark = 0x14303978d;
+    if (!done && ((uintptr_t)_ReturnAddress() == mark || rdx == mark)) { done = true; InitGame(); }
+    oStartup(si, rdx);
+}
+
+// ───────────── catálogo ─────────────
+enum Cat { ALL, FAV, RECENT, VEHICLE, ROAD, ROADSIDE, WASTE, CONVOY, RACE, OTHER, CAT_COUNT };
+static const char* kCatName[] = {"Tudo", "Favoritos", "Recentes", "Veículos vazios", "Estrada",
+    "Beira da estrada", "Deserto", "Comboios", "Corridas", "Outros"};
+static const char* kFactions[] = {"Todas", "Buzzards", "Roadkill", "Scrotus", "Gastown"};
+struct Entry { std::string path, label, lower; int cat; };
+static std::vector<Entry> g_items;
+static std::set<std::string> g_fav;
+static std::vector<std::string> g_recent;
+static std::string g_favFile;
+
+static std::string Lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+static bool Has(const std::string& s, const char* t) { return s.find(t) != std::string::npos; }
+
+static void AddEntry(const char* p) {
+    Entry e; e.path = p;
+    std::string n = e.path.substr(e.path.rfind('/') + 1);
+    for (const char* pre : {"a00_", "a01_", "vehicle_empty_", "encounters_", "en_", "encounter_"})
+        if (n.rfind(pre, 0) == 0) n.erase(0, strlen(pre));
+    bool up = true;
+    for (char& c : n) { if (c == '_') { c = ' '; up = true; } else if (up) { c = (char)toupper((unsigned char)c); up = false; } }
+    e.label = n; e.lower = Lower(n + " " + e.path);
+    e.cat = Has(e.path, "vehicle_empty") ? VEHICLE : Has(e.path, "convoy") ? CONVOY : Has(e.path, "deathrun") ? RACE
+          : (Has(e.path, "roadside") || Has(e.path, "road_side")) ? ROADSIDE : Has(e.path, "/road") ? ROAD
+          : Has(e.path, "wasteland") ? WASTE : OTHER;
+    for (auto& x : g_items) if (x.path == e.path) return;
+    g_items.push_back(e);
+}
+
+static void SaveFav() { std::ofstream f(g_favFile); for (auto& s : g_fav) f << s << '\n'; }
+static void LoadCatalog(HMODULE mod) {
+    for (auto p : kVehicles) AddEntry(p);
+    for (auto p : kAll) AddEntry(p);
+    char path[MAX_PATH]; GetModuleFileNameA(mod, path, MAX_PATH);
+    g_favFile = std::string(path) + ".favoritos.txt";
+    std::ifstream f(g_favFile); std::string line;
+    while (std::getline(f, line)) g_fav.insert(line);
+}
+
+// ───────────── HUD ─────────────
+static float S = 1.0f;   // escala pela resolução
+static ImFont* g_big;
+static const ImVec4 kAccent(0.96f, 0.52f, 0.13f, 1), kDim(0.60f, 0.57f, 0.53f, 1);
+
+static void Theme() {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding = 14; s.ChildRounding = 10; s.FrameRounding = 7; s.GrabRounding = 7; s.ScrollbarRounding = 9;
+    s.WindowBorderSize = 1; s.ChildBorderSize = 0; s.ScrollbarSize = 9;
+    s.WindowPadding = {18, 16}; s.FramePadding = {11, 8}; s.ItemSpacing = {10, 8};
+    s.SelectableTextAlign = {0, 0.5f};
+    auto c = s.Colors;
+    c[ImGuiCol_WindowBg] = {0.055f, 0.050f, 0.047f, 0.96f};
+    c[ImGuiCol_ChildBg] = {0.095f, 0.087f, 0.080f, 1};
+    c[ImGuiCol_Border] = {0.96f, 0.52f, 0.13f, 0.30f};
+    c[ImGuiCol_Text] = {0.94f, 0.91f, 0.86f, 1};
+    c[ImGuiCol_TextDisabled] = kDim;
+    c[ImGuiCol_FrameBg] = c[ImGuiCol_Button] = {0.16f, 0.14f, 0.125f, 1};
+    c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_ButtonHovered] = {0.26f, 0.19f, 0.13f, 1};
+    c[ImGuiCol_FrameBgActive] = c[ImGuiCol_ButtonActive] = {0.45f, 0.26f, 0.10f, 1};
+    c[ImGuiCol_Header] = {0.96f, 0.52f, 0.13f, 0.22f};
+    c[ImGuiCol_HeaderHovered] = {0.96f, 0.52f, 0.13f, 0.14f};
+    c[ImGuiCol_HeaderActive] = {0.96f, 0.52f, 0.13f, 0.35f};
+    c[ImGuiCol_SliderGrab] = c[ImGuiCol_SliderGrabActive] = c[ImGuiCol_CheckMark] = kAccent;
+    c[ImGuiCol_ScrollbarBg] = {0, 0, 0, 0};
+    s.ScaleAllSizes(S);
+}
+
+static void Draw() {
+    static int cat = ALL, faction = 0, sel = 0, qty = 1;
+    static float dist = 8.0f, height = 0.2f, side = 0.0f, toastUntil = 0;
+    static char search[128] = "";
+    static std::string toast;
+    ImGuiIO& io = ImGui::GetIO();
+
+    ImGui::GetBackgroundDrawList()->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(0, 0, 0, 110));
+    ImGui::SetNextWindowSize({1040 * S, 640 * S});
+    ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f}, ImGuiCond_Appearing, {0.5f, 0.5f});
+    ImGui::Begin("##spawner", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings);
+
+    ImGui::PushFont(g_big); ImGui::TextColored(kAccent, "WASTELAND SPAWNER"); ImGui::PopFont();
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - 420 * S);
+    ImGui::TextDisabled("Enter: criar   •   duplo clique: criar   •   Esc: fechar");
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputTextWithHint("##search", "Buscar veículo, encontro, facção...", search, sizeof(search));
+
+    const float h = ImGui::GetContentRegionAvail().y;
+    const auto pad = ImGuiChildFlags_AlwaysUseWindowPadding;
+
+    ImGui::BeginChild("cats", {200 * S, h}, pad);
+    for (int i = 0; i < CAT_COUNT; i++)
+        if (ImGui::Selectable(kCatName[i], cat == i, 0, {0, 30 * S})) cat = i;
+    ImGui::Spacing(); ImGui::TextDisabled("FACÇÃO");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::Combo("##faction", &faction, kFactions, IM_ARRAYSIZE(kFactions));
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    std::string term = Lower(search), fac = Lower(kFactions[faction]);
+    std::vector<int> view;
+    for (int i = 0; i < (int)g_items.size(); i++) {
+        const Entry& e = g_items[i];
+        bool ok = cat == ALL || e.cat == cat
+            || (cat == FAV && g_fav.count(e.path))
+            || (cat == RECENT && std::find(g_recent.begin(), g_recent.end(), e.path) != g_recent.end());
+        if (ok && faction) ok = Has(e.lower, fac.c_str());
+        if (ok && !term.empty()) ok = Has(e.lower, term.c_str());
+        if (ok) view.push_back(i);
+    }
+    if (!view.empty() && std::find(view.begin(), view.end(), sel) == view.end()) sel = view[0];
+
+    bool spawn = false;
+    ImGui::BeginChild("list", {500 * S, h}, pad);
+    ImGui::TextDisabled("%d resultados", (int)view.size());
+    ImGuiListClipper clip; clip.Begin((int)view.size());
+    while (clip.Step())
+        for (int row = clip.DisplayStart; row < clip.DisplayEnd; row++) {
+            int i = view[row]; const Entry& e = g_items[i];
+            ImGui::PushID(i);
+            if (ImGui::Selectable("##row", sel == i, ImGuiSelectableFlags_AllowDoubleClick, {0, 44 * S})) {
+                sel = i; if (ImGui::IsMouseDoubleClicked(0)) spawn = true;
+            }
+            ImVec2 p = ImGui::GetItemRectMin();
+            auto dl = ImGui::GetWindowDrawList();
+            if (sel == i) dl->AddRectFilled(p, {p.x + 3 * S, p.y + 44 * S}, ImGui::GetColorU32(kAccent));
+            dl->AddText({p.x + 12 * S, p.y + 4 * S}, ImGui::GetColorU32(ImGuiCol_Text), e.label.c_str());
+            dl->AddText({p.x + 12 * S, p.y + 23 * S}, ImGui::GetColorU32(kDim), kCatName[e.cat]);
+            if (g_fav.count(e.path))
+                dl->AddCircleFilled({p.x + ImGui::GetItemRectSize().x - 14 * S, p.y + 22 * S}, 4 * S, ImGui::GetColorU32(kAccent));
+            ImGui::PopID();
+        }
+    ImGui::EndChild();
+    ImGui::SameLine();
+
+    ImGui::BeginChild("details", {0, h}, pad);
+    if (!view.empty()) {
+        const Entry& e = g_items[sel];
+        ImGui::PushFont(g_big); ImGui::TextWrapped("%s", e.label.c_str()); ImGui::PopFont();
+        ImGui::TextColored(kAccent, "%s", kCatName[e.cat]);
+        ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+        ImGui::TextWrapped("%s", e.path.c_str());
+        ImGui::PopStyleColor();
+        bool fav = g_fav.count(e.path) > 0;
+        if (ImGui::Button(fav ? "Remover dos favoritos" : "Adicionar aos favoritos", {-1, 0})) {
+            if (fav) g_fav.erase(e.path); else g_fav.insert(e.path);
+            SaveFav();
+        }
+        ImGui::Separator();
+        ImGui::PushItemWidth(-1);
+        ImGui::TextDisabled("Distância à frente"); ImGui::SliderFloat("##d", &dist, 3, 60, "%.0f m");
+        ImGui::TextDisabled("Altura"); ImGui::SliderFloat("##h", &height, 0, 15, "%.1f m");
+        ImGui::TextDisabled("Deslocamento lateral"); ImGui::SliderFloat("##s", &side, -20, 20, "%.0f m");
+        ImGui::TextDisabled("Quantidade"); ImGui::SliderInt("##q", &qty, 1, 10);
+        ImGui::PopItemWidth();
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - 68 * S));
+        ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.05f, 0.02f, 1));
+        ImGui::PushFont(g_big);
+        spawn |= ImGui::Button("CRIAR", {-1, 50 * S});
+        ImGui::PopFont(); ImGui::PopStyleColor(2);
+        spawn |= ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+        if (spawn) {
+            const Entry& t = g_items[sel];
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                for (int k = 0; k < qty; k++) g_queue.push_back({t.path, dist, height, side + k * 4.0f});
+            }
+            g_recent.erase(std::remove(g_recent.begin(), g_recent.end(), t.path), g_recent.end());
+            g_recent.insert(g_recent.begin(), t.path);
+            if (g_recent.size() > 15) g_recent.pop_back();
+            toast = "Criando " + std::to_string(qty) + "x " + t.label;
+            toastUntil = (float)ImGui::GetTime() + 2.5f;
+        }
+    } else ImGui::TextDisabled("Nada encontrado.");
+    ImGui::EndChild();
+    ImGui::End();
+
+    if (ImGui::GetTime() < toastUntil) {
+        ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y - 60 * S}, 0, {0.5f, 1});
+        ImGui::Begin("##toast", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+        ImGui::TextColored(kAccent, "%s", toast.c_str());
+        ImGui::End();
+    }
+}
+
+// ───────────── DirectX 11 / janela ─────────────
+using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+using ResizeFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+static PresentFn oPresent;
+static ResizeFn oResize;
+static ID3D11Device* g_dev; static ID3D11DeviceContext* g_ctx; static ID3D11RenderTargetView* g_rtv;
+static WNDPROC oWndProc;
+
+static LRESULT CALLBACK hkWndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if ((m == WM_KEYDOWN) && !(lp & (1 << 30))) {
+        bool typing = g_open && ImGui::GetIO().WantTextInput;
+        // "/" (US), "/" (ABNT2 = 0xC1), "/" do numérico ou F8
+        bool key = wp == VK_F8 || (!typing && (wp == VK_OEM_2 || wp == 0xC1 || wp == VK_DIVIDE));
+        if (key || (g_open && wp == VK_ESCAPE)) { g_open = !g_open && key; return 0; }
+    }
+    if (g_open) {
+        ImGui_ImplWin32_WndProcHandler(w, m, wp, lp);
+        if ((m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_INPUT)
+            return DefWindowProcW(w, m, wp, lp);
+    }
+    return CallWindowProcW(oWndProc, w, m, wp, lp);
+}
+
+static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    static bool ready = false;
+    if (!ready && SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&g_dev))) {
+        g_dev->GetImmediateContext(&g_ctx);
+        DXGI_SWAP_CHAIN_DESC d; sc->GetDesc(&d);
+        S = std::max(0.8f, d.BufferDesc.Height / 1080.0f);
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr;
+        const char* font = "C:\\Windows\\Fonts\\segoeui.ttf";
+        if (GetFileAttributesA(font) != INVALID_FILE_ATTRIBUTES) {
+            io.Fonts->AddFontFromFileTTF(font, 18 * S);
+            g_big = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 26 * S);
+        }
+        Theme();
+        ImGui_ImplWin32_Init(d.OutputWindow);
+        ImGui_ImplDX11_Init(g_dev, g_ctx);
+        oWndProc = (WNDPROC)SetWindowLongPtrW(d.OutputWindow, GWLP_WNDPROC, (LONG_PTR)hkWndProc);
+        ready = true;
+    }
+    if (ready) {
+        if (!g_rtv) {
+            ID3D11Texture2D* bb = nullptr;
+            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) {
+                g_dev->CreateRenderTargetView(bb, nullptr, &g_rtv); bb->Release();
+            }
+        }
+        ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame();
+        ImGui::GetIO().MouseDrawCursor = g_open;
+        ImGui::NewFrame();
+        if (g_open) Draw();
+        ImGui::Render();
+        ID3D11RenderTargetView* old = nullptr; ID3D11DepthStencilView* ds = nullptr;
+        g_ctx->OMGetRenderTargets(1, &old, &ds);
+        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        g_ctx->OMSetRenderTargets(1, &old, ds);
+        if (old) old->Release();
+        if (ds) ds->Release();
+    }
+    return oPresent(sc, sync, flags);
+}
+
+static HRESULT WINAPI hkResize(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
+    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+    return oResize(sc, n, w, h, f, fl);
+}
+
+static DWORD WINAPI HookD3D(LPVOID) {
+    Sleep(3000);
+    HWND w = CreateWindowExA(0, "STATIC", "", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, 0, 0, 0, 0);
+    DXGI_SWAP_CHAIN_DESC d = {};
+    d.BufferCount = 1; d.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.OutputWindow = w; d.SampleDesc.Count = 1; d.Windowed = TRUE;
+    IDXGISwapChain* sc; ID3D11Device* dev; ID3D11DeviceContext* ctx;
+    if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &d, &sc, &dev, nullptr, &ctx))) {
+        void** vt = *reinterpret_cast<void***>(sc);
+        void* present = vt[8]; void* resize = vt[13];
+        sc->Release(); dev->Release(); ctx->Release();
+        MH_CreateHook(present, (void*)&hkPresent, (void**)&oPresent);
+        MH_CreateHook(resize, (void*)&hkResize, (void**)&oResize);
+        MH_EnableHook(present); MH_EnableHook(resize);
+    }
+    DestroyWindow(w);
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE mod, DWORD reason, LPVOID) {
+    if (reason != DLL_PROCESS_ATTACH) return TRUE;
+    DisableThreadLibraryCalls(mod);
+    LoadCatalog(mod);
+    MH_Initialize();
+    g_gog = *reinterpret_cast<uint64_t*>(0x14192a150) == 0x1c3c00001bf0ULL;
+    if (g_gog) InitGame();
+    else {
+        void* f = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetStartupInfoW");
+        MH_CreateHook(f, (void*)&hkStartup, (void**)&oStartup);
+        MH_EnableHook(f);
+    }
+    CloseHandle(CreateThread(nullptr, 0, HookD3D, nullptr, 0, nullptr));
+    return TRUE;
+}

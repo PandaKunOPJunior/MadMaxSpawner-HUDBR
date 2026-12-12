@@ -1,0 +1,13 @@
+COMO COMPILAR (sem instalar nada)
+1. Crie um repositório no GitHub e envie TODO o conteúdo desta pasta, inclusive a pasta .github.
+2. Aba Actions > build > aguarde ficar verde > baixe o artefato "mm_spawner".
+Alternativa local (Visual Studio 2022 com C++ e CMake):
+   cmake -B build -A x64
+   cmake --build build --config Release
+
+INSTALAR
+Faça backup do mm_spawner.asi original (fora da pasta scripts) e coloque o novo em "Mad Max\scripts".
+Requer o Ultimate ASI Loader, como antes.
+
+USO
+Abrir/fechar: "/" ou F8. Esc fecha. Enter ou duplo clique cria.
