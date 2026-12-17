@@ -264,6 +264,86 @@ static void OnHotkey(WPARAM vk) {
     if (vk == VK_F12) RestorePos();
 }
 
+// ── trainer no HUD compacto (teclado numérico) ──
+static float g_pstep = 5.0f;   // passo de X/Y/altura
+struct CRow { char label[40]; char value[32]; bool locked; };
+static float StepFor(const Field& f) {
+    const char* n = f.name;
+    if (!strcmp(n, "X") || !strcmp(n, "Y") || !strcmp(n, "Altura")) return g_pstep;
+    if (!strcmp(n, "Sucata")) return 100;
+    if (!strcmp(n, "Fúria")) return 50;
+    if (!strcmp(n, "Hora do dia")) return 0.5f;
+    if (!strncmp(n, "Munição", 8) || !strcmp(n, "Boost") || !strncmp(n, "Água", 5)) return 5;
+    if (!strcmp(n, "Nível de lenda") || !strcmp(n, "Griffa")) return 1;
+    return 10;   // vida, vida do carro, combustível
+}
+static int CompactCount() { return g_on ? 2 + (int)Fields().size() + 4 : 1; }
+static CRow CompactRow(int i) {
+    CRow r{};
+    auto& F = Fields(); const int nf = (int)F.size();
+    if (!g_on) { snprintf(r.label, sizeof r.label, "Ativar cheats"); snprintf(r.value, sizeof r.value, "5"); return r; }
+    if (i == 0) { snprintf(r.label, sizeof r.label, "Cheats"); snprintf(r.value, sizeof r.value, "ATIVOS"); }
+    else if (i == 1) {
+        snprintf(r.label, sizeof r.label, "Godmode");
+        snprintf(r.value, sizeof r.value, "%s", *(uint8_t*)SL(S_GOD) ? "LIGADO" : "DESLIGADO");
+    } else if (i < 2 + nf) {
+        Field& f = F[i - 2];
+        snprintf(r.label, sizeof r.label, "%s", f.name);
+        uintptr_t a = f.addr();
+        if (!a) snprintf(r.value, sizeof r.value, "--");
+        else if (f.t == VF) { float v = 0; Rd(a, v); snprintf(r.value, sizeof r.value, "%.1f", v); }
+        else if (f.t == VI) { int32_t v = 0; Rd(a, v); snprintf(r.value, sizeof r.value, "%d", v); }
+        else { uint16_t v = 0; Rd(a, v); snprintf(r.value, sizeof r.value, "%d", (int)v); }
+        r.locked = f.lock;
+    } else {
+        static const char* A[] = {"Salvar posição", "Restaurar posição", "Ir ao marcador", "Marcador (longe)"};
+        snprintf(r.label, sizeof r.label, "%s", A[std::min(3, i - 2 - nf)]);
+    }
+    return r;
+}
+static void CompactAdjust(int i, int dir) {
+    if (!g_on) return;
+    auto& F = Fields(); const int nf = (int)F.size();
+    if (i == 1) { uint8_t* g = (uint8_t*)SL(S_GOD); *g = !*g; return; }
+    if (i < 2 || i >= 2 + nf) return;
+    Field& f = F[i - 2]; uintptr_t a = f.addr(); if (!a) return;
+    const float st = StepFor(f) * dir;
+    if (f.t == VF) { float v = 0; if (!Rd(a, v)) return; v += st; Wr(a, v); f.fv = v; }
+    else if (f.t == VI) { int32_t v = 0; if (!Rd(a, v)) return; v += (int)st; Wr<int32_t>(a, v); f.iv = v; }
+    else { uint16_t w = 0; if (!Rd(a, w)) return; int v = std::max(0, std::min(65535, (int)w + (int)st)); Wr<uint16_t>(a, (uint16_t)v); f.iv = v; }
+}
+static void CompactMax(int i) {
+    auto& F = Fields();
+    if (!g_on || i < 2 || i >= 2 + (int)F.size()) return;
+    Field& f = F[i - 2];
+    if (f.maxBtn > 0 && f.addr()) { Wr<float>(f.addr(), f.maxBtn); f.fv = f.maxBtn; }
+}
+static void CompactActivate(int i) {
+    if (!g_on) { Enable(); return; }
+    if (i == 0) { Disable(); return; }
+    if (i == 1) { CompactAdjust(1, 1); return; }
+    auto& F = Fields(); const int nf = (int)F.size();
+    if (i < 2 + nf) {
+        Field& f = F[i - 2];
+        if (f.lock) { f.lock = false; return; }
+        uintptr_t a = f.addr(); if (!a) return;
+        if (f.t == VF) Rd(a, f.fv);
+        else if (f.t == VI) Rd(a, f.iv);
+        else { uint16_t w = 0; Rd(a, w); f.iv = w; }
+        f.lock = true;
+        return;
+    }
+    switch (i - 2 - nf) { case 0: SavePos(); break; case 1: RestorePos(); break; case 2: TeleportWaypoint(false); break; default: TeleportWaypoint(true); }
+}
+static const char* CompactHint(int i) {
+    if (!g_on) return "Carregue o save antes de ativar.";
+    const int nf = (int)Fields().size();
+    if (i == 0) return "5 desativa e restaura o jogo.";
+    if (i == 1) return "4/6 ou 5 liga e desliga.";
+    if (i < 2 + nf) return Fields()[i - 2].maxBtn > 0 ? "4/6 valor  5 travar  9 máximo." : "4/6 muda o valor  5 trava.";
+    return "5 executa. O marcador vem do mapa.";
+}
+
 // ── interface ──
 static void DrawTab(float S, ImVec4 accent, ImVec4 dim) {
     ImGui::BeginChild("trainer", {0, ImGui::GetContentRegionAvail().y}, ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -308,7 +388,7 @@ static void DrawTab(float S, ImVec4 accent, ImVec4 dim) {
             ImGui::PopID();
         }
         ImGui::Spacing(); ImGui::TextColored(accent, "TELEPORTE");
-        static float step = 5.0f; static bool longTp = false;
+        float& step = g_pstep; static bool longTp = false;
         ImGui::SetNextItemWidth(200 * S); ImGui::SliderFloat("passo", &step, 1, 100, "%.0f m");
         uintptr_t c = CoordBase();
         if (c) {

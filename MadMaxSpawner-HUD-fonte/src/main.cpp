@@ -32,6 +32,7 @@ struct Request { std::string name; float dist, height, side; };
 static std::mutex g_lock;
 static std::deque<Request> g_queue;
 static bool g_open = false;
+static bool g_compact = true;   // o menu SEMPRE abre no modo compacto (jogo livre, teclado numérico)
 
 // roda SOMENTE na thread do jogo
 static void SpawnNow(const Request& r) {
@@ -86,7 +87,8 @@ static TickFn oTick;
 static void hkTick(void* a, void* b, void* c, void* d) {
     oTick(a, b, c, d);
     static bool applied = false;
-    if (applied != g_open) { applied = g_open; ApplyGameInput(applied); }
+    const bool want = g_open && !g_compact;   // compacto: o personagem continua andando
+    if (applied != want) { applied = want; ApplyGameInput(applied); }
     Request r; bool has = false;
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -197,7 +199,6 @@ static void Theme() {
 }
 
 // ───────────── estado compartilhado entre os dois modos ─────────────
-static bool g_compact = true;           // o menu SEMPRE abre no modo compacto
 static int g_tab = 0;                   // aba do modo expandido (0 spawner, 1 trainer)
 static int qty = 1;
 static float dist = 8.0f, height = 0.2f, side = 0.0f, toastUntil = 0;
@@ -231,15 +232,13 @@ static bool InCat(const Entry& e, int c) {
 }
 
 // ───────────── modo compacto: lista vertical, navegação por teclado ─────────────
-static int g_view = 0, g_row = 0, g_cat = ALL, g_csel = 0;
-static bool g_focus = false;
-static char g_csearch[128] = "";
+static int g_view = 0, g_row = 0, g_cat = ALL, g_csel = 0, g_tsel = 0;
 static const char* g_ctitle = "";
 
 static void DrawCompact() {
     struct Row { const char* label; int cat; const char* hint; };
     static const Row rows[] = {
-        {"Buscar em tudo", -1, "Procure qualquer veículo ou encontro."},
+        {"Todos os itens", -1, "Lista completa de entidades."},
         {"Favoritos", FAV, "Seus itens marcados."},
         {"Recentes", RECENT, "Os últimos que você criou."},
         {"Veículos vazios", VEHICLE, "Carros sem motorista, prontos para usar."},
@@ -254,9 +253,12 @@ static void DrawCompact() {
         {"Modo expandido", -3, "Painel completo com filtros e controles."}};
     const int N = IM_ARRAYSIZE(rows);
     ImGuiIO& io = ImGui::GetIO();
-    const bool moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
-    const bool enter = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
-    const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true), down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true);
+    auto K = [](ImGuiKey k, bool rep = false) { return ImGui::IsKeyPressed(k, rep); };
+    // teclado numérico (NumLock ligado): 8 sobe, 2 desce, 4/6 quantidade, 5 ou Enter confirma, 0 volta, 9/3 pula página
+    const bool enter = K(ImGuiKey_Keypad5) || K(ImGuiKey_Enter) || K(ImGuiKey_KeypadEnter);
+    const bool up = K(ImGuiKey_Keypad8, true), down = K(ImGuiKey_Keypad2, true);
+    const bool back = K(ImGuiKey_Keypad0) || K(ImGuiKey_KeypadDecimal);
+    if (K(ImGuiKey_KeypadAdd)) { g_compact = false; return; }
 
     ImGui::SetNextWindowSize({380 * S, 690 * S});
     ImGui::SetNextWindowPos({40 * S, io.DisplaySize.y * 0.5f}, ImGuiCond_Always, {0, 0.5f});
@@ -291,12 +293,12 @@ static void DrawCompact() {
         if (up) g_row = (g_row + N - 1) % N;
         if (down) g_row = (g_row + 1) % N;
         desc = rows[g_row].hint;
+        if (back) g_open = false;
         ImGui::SetCursorPos({0, top});
         for (int i = 0; i < N; i++) {
             ImGui::PushID(i);
             const ImVec2 q = ImGui::GetCursorScreenPos();
-            bool clicked = ImGui::Selectable("##r", false, 0, {w, rowH});
-            if (ImGui::IsItemHovered() && moved) g_row = i;
+            ImGui::Dummy({w, rowH});
             const bool sel = g_row == i;
             if (sel) dl->AddRectFilledMultiColor(q, {q.x + w, q.y + rowH}, orange, light, light, orange);
             const ImU32 tc = sel ? dark : text;
@@ -309,39 +311,69 @@ static void DrawCompact() {
                 char b[16]; snprintf(b, sizeof b, "%d", n);
                 dl->AddText({q.x + w - ImGui::CalcTextSize(b).x - 18 * S, q.y + 9 * S}, sel ? dark : dim, b);
             }
-            if (clicked || (enter && sel)) {
+            if (enter && sel) {
                 const Row& r = rows[i];
-                if (r.cat == -2) { g_compact = false; g_tab = 1; }
+                if (r.cat == -2) { g_view = 2; g_tsel = 0; g_ctitle = "TRAINER"; }
                 else if (r.cat == -3) { g_compact = false; g_tab = 0; }
-                else { g_view = 1; g_cat = r.cat < 0 ? ALL : r.cat; g_ctitle = r.label; g_csel = 0; g_csearch[0] = 0; g_focus = true; }
+                else { g_view = 1; g_cat = r.cat < 0 ? ALL : r.cat; g_ctitle = r.label; g_csel = 0; }
             }
             ImGui::PopID();
         }
+    } else if (g_view == 2) {   // trainer compacto
+        const int prev = g_tsel;
+        if (up) g_tsel--;
+        if (down) g_tsel++;
+        g_tsel = std::max(0, std::min(g_tsel, cheats::CompactCount() - 1));
+        if (K(ImGuiKey_Keypad4, true)) cheats::CompactAdjust(g_tsel, -1);
+        if (K(ImGuiKey_Keypad6, true)) cheats::CompactAdjust(g_tsel, +1);
+        if (K(ImGuiKey_Keypad9)) cheats::CompactMax(g_tsel);
+        if (enter) cheats::CompactActivate(g_tsel);
+        if (back) g_view = 0;
+        ImGui::SetCursorPos({0, top});
+        ImGui::BeginChild("##ct", {w, H - top - foot}, 0, ImGuiWindowFlags_NoBackground);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
+        const float rw = ImGui::GetContentRegionAvail().x;
+        const int cnt = cheats::CompactCount();
+        ImGuiListClipper clip; clip.Begin(cnt, rowH);
+        while (clip.Step())
+            for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++) {
+                cheats::CRow cr = cheats::CompactRow(r);
+                ImGui::PushID(r);
+                const ImVec2 q = ImGui::GetCursorScreenPos();
+                ImGui::Dummy({rw, rowH});
+                const bool sel = r == g_tsel;
+                if (sel) {
+                    dl->AddRectFilledMultiColor(q, {q.x + rw, q.y + rowH}, orange, light, light, orange);
+                    if (g_tsel != prev) ImGui::SetScrollHereY();
+                }
+                const ImU32 tc = sel ? dark : text;
+                if (cr.locked) dl->AddCircleFilled({q.x + 9 * S, q.y + rowH * 0.5f}, 3.5f * S, sel ? dark : orange);
+                dl->AddText({q.x + 20 * S, q.y + 9 * S}, tc, cr.label);
+                dl->AddText({q.x + rw - ImGui::CalcTextSize(cr.value).x - 16 * S, q.y + 9 * S}, sel ? dark : orange, cr.value);
+                ImGui::PopID();
+            }
+        ImGui::PopStyleVar();
+        ImGui::EndChild();
+        static char tb[256];
+        snprintf(tb, sizeof tb, "%s\n%s", cheats::CompactHint(g_tsel), cheats::g_status.c_str());
+        desc = tb;
     } else {
-        const bool empty = g_csearch[0] == 0;   // lido ANTES do InputText
-        ImGui::SetCursorPos({14 * S, top});
-        ImGui::SetNextItemWidth(w - 28 * S);
-        if (g_focus) { ImGui::SetKeyboardFocusHere(); g_focus = false; }
-        ImGui::InputTextWithHint("##cs", "Filtrar…", g_csearch, sizeof g_csearch);
-        const std::string term = Lower(g_csearch);
         std::vector<int> v;
         for (int i = 0; i < (int)g_items.size(); i++)
-            if (InCat(g_items[i], g_cat) && (term.empty() || Has(g_items[i].lower, term.c_str()))) v.push_back(i);
+            if (InCat(g_items[i], g_cat)) v.push_back(i);
         const int n = (int)v.size();
         const int prev = g_csel;
         if (up) g_csel--;
         if (down) g_csel++;
-        if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true)) g_csel -= 8;
-        if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true)) g_csel += 8;
+        if (K(ImGuiKey_Keypad9, true)) g_csel -= 8;
+        if (K(ImGuiKey_Keypad3, true)) g_csel += 8;
         g_csel = std::max(0, std::min(g_csel, n - 1));
-        if (empty) {
-            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) qty = std::max(1, qty - 1);
-            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) qty = std::min(10, qty + 1);
-            if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) g_view = 0;
-        }
+        if (K(ImGuiKey_Keypad4, true)) qty = std::max(1, qty - 1);
+        if (K(ImGuiKey_Keypad6, true)) qty = std::min(10, qty + 1);
+        if (back) g_view = 0;
         bool spawn = enter;
-        ImGui::SetCursorPos({0, top + 46 * S});
-        ImGui::BeginChild("##cl", {w, H - (top + 46 * S) - foot}, 0, ImGuiWindowFlags_NoBackground);
+        ImGui::SetCursorPos({0, top});
+        ImGui::BeginChild("##cl", {w, H - top - foot}, 0, ImGuiWindowFlags_NoBackground);
         if (n == 0) ImGui::TextColored(kDim, "  Nada encontrado.");
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
         const float rw = ImGui::GetContentRegionAvail().x;
@@ -351,9 +383,7 @@ static void DrawCompact() {
                 const Entry& e = g_items[v[r]];
                 ImGui::PushID(r);
                 const ImVec2 q = ImGui::GetCursorScreenPos();
-                bool clicked = ImGui::Selectable("##e", false, ImGuiSelectableFlags_AllowDoubleClick, {rw, rowH});
-                if (ImGui::IsItemHovered() && moved) g_csel = r;
-                if (clicked) { g_csel = r; if (ImGui::IsMouseDoubleClicked(0)) spawn = true; }
+                ImGui::Dummy({rw, rowH});
                 const bool sel = r == g_csel;
                 if (sel) {
                     dl->AddRectFilledMultiColor(q, {q.x + rw, q.y + rowH}, orange, light, light, orange);
@@ -366,18 +396,15 @@ static void DrawCompact() {
         ImGui::PopStyleVar();
         ImGui::EndChild();
         if (spawn && n) Enqueue(g_items[v[g_csel]]);
-        char b[64]; snprintf(b, sizeof b, "Quantidade: %d   Distância: %.0f m", qty, dist);
+        static char b[64]; snprintf(b, sizeof b, "Quantidade: %d   Distância: %.0f m", qty, dist);
         desc = b;
-        ImGui::SetCursorPos({16 * S, H - foot + 10 * S});
-        ImGui::TextColored(kDim, "%s", desc);
-        desc = "";
     }
     dl->AddLine({p.x + 14 * S, p.y + H - foot}, {p.x + w - 14 * S, p.y + H - foot}, IM_COL32(90, 70, 48, 255));
     ImGui::SetCursorPos({16 * S, H - foot + 10 * S});
     ImGui::PushTextWrapPos(w - 16 * S); ImGui::TextColored(kDim, "%s", desc); ImGui::PopTextWrapPos();
     ImGui::SetWindowFontScale(0.85f);
     ImGui::SetCursorPos({16 * S, H - 32 * S});
-    ImGui::TextColored(kAccent, "%s", g_view ? "Enter criar  ←→ qtd  Bksp voltar  Tab expandir" : "↑↓ navegar  Enter abrir  Tab expandir");
+    ImGui::TextColored(kAccent, "%s", g_view == 2 ? "8/2 mover   4/6 valor   5 ação   0 voltar" : g_view ? "8/2 mover   5 criar   4/6 qtd   0 voltar" : "8/2 mover   5 abrir   0 fechar   + expandir");
     ImGui::SetWindowFontScale(1.0f);
     ImGui::End();
 }
@@ -494,7 +521,7 @@ static void DrawFull() {
 }
 
 static void Draw() {
-    if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) g_compact = !g_compact;
+    if (!g_compact && ImGui::IsKeyPressed(ImGuiKey_Tab, false)) g_compact = true;   // Tab só no expandido (no compacto o Tab é do jogo)
     if (g_compact) DrawCompact(); else DrawFull();
     DrawToast();
 }
@@ -509,16 +536,24 @@ static WNDPROC oWndProc;
 
 static LRESULT CALLBACK hkWndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if ((m == WM_KEYDOWN) && !(lp & (1 << 30))) {
-        bool typing = g_open && ImGui::GetIO().WantTextInput;
+        bool typing = g_open && !g_compact && ImGui::GetIO().WantTextInput;
         // "/" (US), "/" (ABNT2 = 0xC1), "/" do numérico ou F8
         bool key = wp == VK_F8 || (!typing && (wp == VK_OEM_2 || wp == 0xC1 || wp == VK_DIVIDE));
-        if (key || (g_open && wp == VK_ESCAPE)) { bool was = g_open; g_open = !g_open && key; if (g_open && !was) { g_compact = true; g_view = 0; } return 0; }
+        // Esc fecha só no modo expandido; no compacto ele continua sendo o pause do jogo
+        if (key || (g_open && !g_compact && wp == VK_ESCAPE)) {
+            bool was = g_open; g_open = !g_open && key;
+            if (g_open && !was) { g_compact = true; g_view = 0; }
+            return 0;
+        }
     }
-    if (!g_open && m == WM_KEYDOWN && !(lp & (1 << 30))) cheats::OnHotkey(wp);
-    if (g_open) {
+    if ((!g_open || g_compact) && m == WM_KEYDOWN && !(lp & (1 << 30))) cheats::OnHotkey(wp);
+    if (g_open && !g_compact) {   // expandido: o menu captura teclado e mouse
         ImGui_ImplWin32_WndProcHandler(w, m, wp, lp);
         if ((m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_INPUT)
             return DefWindowProcW(w, m, wp, lp);
+    } else if (g_open && (m == WM_KEYDOWN || m == WM_KEYUP)) {   // compacto: só o teclado numérico (e Enter)
+        if (wp >= VK_NUMPAD0 && wp <= VK_DECIMAL) { ImGui_ImplWin32_WndProcHandler(w, m, wp, lp); return 0; }
+        if (wp == VK_RETURN) ImGui_ImplWin32_WndProcHandler(w, m, wp, lp);   // o jogo também recebe
     }
     return CallWindowProcW(oWndProc, w, m, wp, lp);
 }
@@ -551,7 +586,7 @@ static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
             }
         }
         ImGui_ImplDX11_NewFrame(); ImGui_ImplWin32_NewFrame();
-        ImGui::GetIO().MouseDrawCursor = g_open;
+        ImGui::GetIO().MouseDrawCursor = g_open && !g_compact;
         ImGui::NewFrame();
         if (g_open) Draw();
         ImGui::Render();
