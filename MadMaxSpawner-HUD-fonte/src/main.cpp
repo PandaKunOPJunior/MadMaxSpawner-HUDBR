@@ -19,6 +19,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "entities.h"
+#include "cheats.h"
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 // ───────────── endereços do jogo ─────────────
@@ -91,6 +92,7 @@ static void hkTick(void* a, void* b, void* c, void* d) {
         std::lock_guard<std::mutex> l(g_lock);
         if (!g_queue.empty()) { r = g_queue.front(); g_queue.pop_front(); has = true; }
     }
+    cheats::Tick();
     if (has) SpawnNow(r);   // 1 por tick: evita travadas
 }
 
@@ -120,9 +122,9 @@ static void WINAPI hkStartup(LPSTARTUPINFOW si, uintptr_t rdx) {
 }
 
 // ───────────── catálogo ─────────────
-enum Cat { ALL, FAV, RECENT, VEHICLE, ROAD, ROADSIDE, WASTE, CONVOY, RACE, OTHER, CAT_COUNT };
+enum Cat { ALL, FAV, RECENT, VEHICLE, ROAD, ROADSIDE, WASTE, CONVOY, RACE, OTHER, MELEE, CAT_COUNT };
 static const char* kCatName[] = {"Tudo", "Favoritos", "Recentes", "Veículos vazios", "Estrada",
-    "Beira da estrada", "Deserto", "Comboios", "Corridas", "Outros"};
+    "Beira da estrada", "Deserto", "Comboios", "Corridas", "Outros", "Armas brancas"};
 static const char* kFactions[] = {"Todas", "Buzzards", "Roadkill", "Scrotus", "Gastown"};
 struct Entry { std::string path, label, lower; int cat; };
 static std::vector<Entry> g_items;
@@ -133,7 +135,7 @@ static std::string g_favFile;
 static std::string Lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
 static bool Has(const std::string& s, const char* t) { return s.find(t) != std::string::npos; }
 
-static void AddEntry(const char* p) {
+static void AddEntry(const char* p, int forced = -1) {
     Entry e; e.path = p;
     std::string n = e.path.substr(e.path.rfind('/') + 1);
     for (const char* pre : {"a00_", "a01_", "vehicle_empty_", "encounters_", "en_", "encounter_"})
@@ -144,6 +146,7 @@ static void AddEntry(const char* p) {
     e.cat = Has(e.path, "vehicle_empty") ? VEHICLE : Has(e.path, "convoy") ? CONVOY : Has(e.path, "deathrun") ? RACE
           : (Has(e.path, "roadside") || Has(e.path, "road_side")) ? ROADSIDE : Has(e.path, "/road") ? ROAD
           : Has(e.path, "wasteland") ? WASTE : OTHER;
+    if (forced >= 0) e.cat = forced;
     for (auto& x : g_items) if (x.path == e.path) return;
     g_items.push_back(e);
 }
@@ -156,6 +159,13 @@ static void LoadCatalog(HMODULE mod) {
     g_favFile = std::string(path) + ".favoritos.txt";
     std::ifstream f(g_favFile); std::string line;
     while (std::getline(f, line)) g_fav.insert(line);
+    // armas brancas: um caminho de entidade por linha, sem ".ee"
+    std::ifstream w(std::string(path) + ".armas.txt");
+    while (std::getline(w, line)) {
+        while (!line.empty() && isspace((unsigned char)line.back())) line.pop_back();
+        if (line.size() > 3 && line.compare(line.size() - 3, 3, ".ee") == 0) line.resize(line.size() - 3);
+        if (!line.empty() && line[0] != '#') AddEntry(line.c_str(), MELEE);
+    }
 }
 
 // ───────────── HUD ─────────────
@@ -201,6 +211,14 @@ static void Draw() {
     ImGui::PushFont(g_big); ImGui::TextColored(kAccent, "WASTELAND SPAWNER"); ImGui::PopFont();
     ImGui::SameLine(ImGui::GetContentRegionMax().x - 420 * S);
     ImGui::TextDisabled("Enter: criar   •   duplo clique: criar   •   Esc: fechar");
+    static int tab = 0;
+    for (int i = 0; i < 2; i++) {
+        if (i) ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, tab == i ? ImVec4(0.45f, 0.26f, 0.10f, 1) : ImGui::GetStyle().Colors[ImGuiCol_Button]);
+        if (ImGui::Button(i ? "TRAINER" : "SPAWNER", {150 * S, 0})) tab = i;
+        ImGui::PopStyleColor();
+    }
+    if (tab == 1) { cheats::DrawTab(S, kAccent, kDim); ImGui::End(); return; }
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##search", "Buscar veículo, encontro, facção...", search, sizeof(search));
@@ -292,7 +310,8 @@ static void Draw() {
             toast = "Criando " + std::to_string(qty) + "x " + t.label;
             toastUntil = (float)ImGui::GetTime() + 2.5f;
         }
-    } else ImGui::TextDisabled("Nada encontrado.");
+    } else if (cat == MELEE) ImGui::TextWrapped("Adicione os caminhos das armas em mm_spawner.asi.armas.txt (pasta scripts) e reinicie o jogo.");
+    else ImGui::TextDisabled("Nada encontrado.");
     ImGui::EndChild();
     ImGui::End();
 
@@ -320,6 +339,7 @@ static LRESULT CALLBACK hkWndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         bool key = wp == VK_F8 || (!typing && (wp == VK_OEM_2 || wp == 0xC1 || wp == VK_DIVIDE));
         if (key || (g_open && wp == VK_ESCAPE)) { g_open = !g_open && key; return 0; }
     }
+    if (!g_open && m == WM_KEYDOWN && !(lp & (1 << 30))) cheats::OnHotkey(wp);
     if (g_open) {
         ImGui_ImplWin32_WndProcHandler(w, m, wp, lp);
         if ((m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_INPUT)
