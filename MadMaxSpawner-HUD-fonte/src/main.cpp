@@ -196,11 +196,195 @@ static void Theme() {
     s.ScaleAllSizes(S);
 }
 
-static void Draw() {
-    static int cat = ALL, faction = 0, sel = 0, qty = 1;
-    static float dist = 8.0f, height = 0.2f, side = 0.0f, toastUntil = 0;
+// ───────────── estado compartilhado entre os dois modos ─────────────
+static bool g_compact = true;           // o menu SEMPRE abre no modo compacto
+static int g_tab = 0;                   // aba do modo expandido (0 spawner, 1 trainer)
+static int qty = 1;
+static float dist = 8.0f, height = 0.2f, side = 0.0f, toastUntil = 0;
+static std::string toast;
+
+static void Enqueue(const Entry& t) {
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        for (int k = 0; k < qty; k++) g_queue.push_back({t.path, dist, height, side + k * 4.0f});
+    }
+    g_recent.erase(std::remove(g_recent.begin(), g_recent.end(), t.path), g_recent.end());
+    g_recent.insert(g_recent.begin(), t.path);
+    if (g_recent.size() > 15) g_recent.pop_back();
+    toast = "Criando " + std::to_string(qty) + "x " + t.label;
+    toastUntil = (float)ImGui::GetTime() + 2.5f;
+}
+
+static void DrawToast() {
+    if (ImGui::GetTime() >= toastUntil) return;
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y - 60 * S}, 0, {0.5f, 1});
+    ImGui::Begin("##toast", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextColored(kAccent, "%s", toast.c_str());
+    ImGui::End();
+}
+
+static bool InCat(const Entry& e, int c) {
+    return c == ALL || e.cat == c || (c == FAV && g_fav.count(e.path)) ||
+           (c == RECENT && std::find(g_recent.begin(), g_recent.end(), e.path) != g_recent.end());
+}
+
+// ───────────── modo compacto: lista vertical, navegação por teclado ─────────────
+static int g_view = 0, g_row = 0, g_cat = ALL, g_csel = 0;
+static bool g_focus = false;
+static char g_csearch[128] = "";
+static const char* g_ctitle = "";
+
+static void DrawCompact() {
+    struct Row { const char* label; int cat; const char* hint; };
+    static const Row rows[] = {
+        {"Buscar em tudo", -1, "Procure qualquer veículo ou encontro."},
+        {"Favoritos", FAV, "Seus itens marcados."},
+        {"Recentes", RECENT, "Os últimos que você criou."},
+        {"Veículos vazios", VEHICLE, "Carros sem motorista, prontos para usar."},
+        {"Estrada", ROAD, "Encontros de estrada."},
+        {"Beira da estrada", ROADSIDE, "Acampamentos e pontos de beira de estrada."},
+        {"Deserto", WASTE, "Encontros do deserto aberto."},
+        {"Comboios", CONVOY, "Comboios e escoltas."},
+        {"Corridas", RACE, "Death runs e corridas."},
+        {"Outros", OTHER, "Todo o resto."},
+        {"Armas brancas", MELEE, "Lista em mm_spawner.asi.armas.txt."},
+        {"Trainer", -2, "Vida, munição, teleporte e mais."},
+        {"Modo expandido", -3, "Painel completo com filtros e controles."}};
+    const int N = IM_ARRAYSIZE(rows);
+    ImGuiIO& io = ImGui::GetIO();
+    const bool moved = io.MouseDelta.x != 0 || io.MouseDelta.y != 0;
+    const bool enter = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+    const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow, true), down = ImGui::IsKeyPressed(ImGuiKey_DownArrow, true);
+
+    ImGui::SetNextWindowSize({380 * S, 690 * S});
+    ImGui::SetNextWindowPos({40 * S, io.DisplaySize.y * 0.5f}, ImGuiCond_Always, {0, 0.5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+    ImGui::Begin("##compact", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    const ImVec2 p = ImGui::GetWindowPos();
+    const float w = ImGui::GetWindowWidth(), H = ImGui::GetWindowHeight();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 orange = ImGui::GetColorU32(kAccent), light = IM_COL32(255, 179, 71, 255);
+    const ImU32 dark = IM_COL32(20, 16, 12, 255), rust = IM_COL32(150, 64, 20, 255), text = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImU32 dim = ImGui::GetColorU32(kDim);
+    const float top = 100 * S, rowH = 38 * S, foot = 92 * S;
+
+    for (float x = -20 * S; x < w; x += 28 * S)   // faixa de perigo
+        dl->AddQuadFilled({p.x + x, p.y + 10 * S}, {p.x + x + 14 * S, p.y + 10 * S}, {p.x + x + 24 * S, p.y}, {p.x + x + 10 * S, p.y}, orange);
+    dl->AddRectFilledMultiColor({p.x, p.y + 10 * S}, {p.x + w, p.y + 92 * S}, rust, orange, orange, rust);
+    ImGui::SetCursorPos({18 * S, 20 * S});
+    ImGui::PushFont(g_big); ImGui::PushStyleColor(ImGuiCol_Text, dark);
+    ImGui::TextUnformatted("WASTELAND SPAWNER");
+    ImGui::PopFont();
+    ImGui::SetCursorPos({18 * S, 60 * S});
+    ImGui::TextUnformatted(g_view == 0 ? "MENU PRINCIPAL" : g_ctitle);
+    ImGui::PopStyleColor();
+    if (g_view == 0) {
+        char b[16]; snprintf(b, sizeof b, "%d/%d", g_row + 1, N);
+        dl->AddText({p.x + w - ImGui::CalcTextSize(b).x - 18 * S, p.y + 62 * S}, dark, b);
+    }
+
+    const char* desc = "";
+    if (g_view == 0) {
+        if (up) g_row = (g_row + N - 1) % N;
+        if (down) g_row = (g_row + 1) % N;
+        desc = rows[g_row].hint;
+        ImGui::SetCursorPos({0, top});
+        for (int i = 0; i < N; i++) {
+            ImGui::PushID(i);
+            const ImVec2 q = ImGui::GetCursorScreenPos();
+            bool clicked = ImGui::Selectable("##r", false, 0, {w, rowH});
+            if (ImGui::IsItemHovered() && moved) g_row = i;
+            const bool sel = g_row == i;
+            if (sel) dl->AddRectFilledMultiColor(q, {q.x + w, q.y + rowH}, orange, light, light, orange);
+            const ImU32 tc = sel ? dark : text;
+            const float cy = q.y + rowH * 0.5f;
+            dl->AddQuadFilled({q.x + 22 * S, cy - 5 * S}, {q.x + 27 * S, cy}, {q.x + 22 * S, cy + 5 * S}, {q.x + 17 * S, cy}, tc);
+            dl->AddText({q.x + 40 * S, q.y + 9 * S}, tc, rows[i].label);
+            if (rows[i].cat >= -1) {
+                int n = 0;
+                for (auto& e : g_items) n += InCat(e, rows[i].cat < 0 ? ALL : rows[i].cat);
+                char b[16]; snprintf(b, sizeof b, "%d", n);
+                dl->AddText({q.x + w - ImGui::CalcTextSize(b).x - 18 * S, q.y + 9 * S}, sel ? dark : dim, b);
+            }
+            if (clicked || (enter && sel)) {
+                const Row& r = rows[i];
+                if (r.cat == -2) { g_compact = false; g_tab = 1; }
+                else if (r.cat == -3) { g_compact = false; g_tab = 0; }
+                else { g_view = 1; g_cat = r.cat < 0 ? ALL : r.cat; g_ctitle = r.label; g_csel = 0; g_csearch[0] = 0; g_focus = true; }
+            }
+            ImGui::PopID();
+        }
+    } else {
+        const bool empty = g_csearch[0] == 0;   // lido ANTES do InputText
+        ImGui::SetCursorPos({14 * S, top});
+        ImGui::SetNextItemWidth(w - 28 * S);
+        if (g_focus) { ImGui::SetKeyboardFocusHere(); g_focus = false; }
+        ImGui::InputTextWithHint("##cs", "Filtrar…", g_csearch, sizeof g_csearch);
+        const std::string term = Lower(g_csearch);
+        std::vector<int> v;
+        for (int i = 0; i < (int)g_items.size(); i++)
+            if (InCat(g_items[i], g_cat) && (term.empty() || Has(g_items[i].lower, term.c_str()))) v.push_back(i);
+        const int n = (int)v.size();
+        const int prev = g_csel;
+        if (up) g_csel--;
+        if (down) g_csel++;
+        if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true)) g_csel -= 8;
+        if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true)) g_csel += 8;
+        g_csel = std::max(0, std::min(g_csel, n - 1));
+        if (empty) {
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true)) qty = std::max(1, qty - 1);
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, true)) qty = std::min(10, qty + 1);
+            if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) g_view = 0;
+        }
+        bool spawn = enter;
+        ImGui::SetCursorPos({0, top + 46 * S});
+        ImGui::BeginChild("##cl", {w, H - (top + 46 * S) - foot}, 0, ImGuiWindowFlags_NoBackground);
+        if (n == 0) ImGui::TextColored(kDim, "  Nada encontrado.");
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0, 0});
+        const float rw = ImGui::GetContentRegionAvail().x;
+        ImGuiListClipper clip; clip.Begin(n, rowH);
+        while (clip.Step())
+            for (int r = clip.DisplayStart; r < clip.DisplayEnd; r++) {
+                const Entry& e = g_items[v[r]];
+                ImGui::PushID(r);
+                const ImVec2 q = ImGui::GetCursorScreenPos();
+                bool clicked = ImGui::Selectable("##e", false, ImGuiSelectableFlags_AllowDoubleClick, {rw, rowH});
+                if (ImGui::IsItemHovered() && moved) g_csel = r;
+                if (clicked) { g_csel = r; if (ImGui::IsMouseDoubleClicked(0)) spawn = true; }
+                const bool sel = r == g_csel;
+                if (sel) {
+                    dl->AddRectFilledMultiColor(q, {q.x + rw, q.y + rowH}, orange, light, light, orange);
+                    if (g_csel != prev) ImGui::SetScrollHereY();
+                }
+                dl->AddText({q.x + 16 * S, q.y + 9 * S}, sel ? dark : text, e.label.c_str());
+                if (g_fav.count(e.path)) dl->AddCircleFilled({q.x + rw - 16 * S, q.y + rowH * 0.5f}, 4 * S, sel ? dark : orange);
+                ImGui::PopID();
+            }
+        ImGui::PopStyleVar();
+        ImGui::EndChild();
+        if (spawn && n) Enqueue(g_items[v[g_csel]]);
+        char b[64]; snprintf(b, sizeof b, "Quantidade: %d   Distância: %.0f m", qty, dist);
+        desc = b;
+        ImGui::SetCursorPos({16 * S, H - foot + 10 * S});
+        ImGui::TextColored(kDim, "%s", desc);
+        desc = "";
+    }
+    dl->AddLine({p.x + 14 * S, p.y + H - foot}, {p.x + w - 14 * S, p.y + H - foot}, IM_COL32(90, 70, 48, 255));
+    ImGui::SetCursorPos({16 * S, H - foot + 10 * S});
+    ImGui::PushTextWrapPos(w - 16 * S); ImGui::TextColored(kDim, "%s", desc); ImGui::PopTextWrapPos();
+    ImGui::SetWindowFontScale(0.85f);
+    ImGui::SetCursorPos({16 * S, H - 32 * S});
+    ImGui::TextColored(kAccent, "%s", g_view ? "Enter criar  ←→ qtd  Bksp voltar  Tab expandir" : "↑↓ navegar  Enter abrir  Tab expandir");
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::End();
+}
+
+static void DrawFull() {
+    static int cat = ALL, faction = 0, sel = 0;
     static char search[128] = "";
-    static std::string toast;
     ImGuiIO& io = ImGui::GetIO();
 
     ImGui::GetBackgroundDrawList()->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(0, 0, 0, 110));
@@ -211,13 +395,14 @@ static void Draw() {
     ImGui::PushFont(g_big); ImGui::TextColored(kAccent, "WASTELAND SPAWNER"); ImGui::PopFont();
     ImGui::SameLine(ImGui::GetContentRegionMax().x - 420 * S);
     ImGui::TextDisabled("Enter: criar   •   duplo clique: criar   •   Esc: fechar");
-    static int tab = 0;
+    int& tab = g_tab;
     for (int i = 0; i < 2; i++) {
         if (i) ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, tab == i ? ImVec4(0.45f, 0.26f, 0.10f, 1) : ImGui::GetStyle().Colors[ImGuiCol_Button]);
         if (ImGui::Button(i ? "TRAINER" : "SPAWNER", {150 * S, 0})) tab = i;
         ImGui::PopStyleColor();
     }
+    ImGui::SameLine(); if (ImGui::Button("COMPACTO  [Tab]", {170 * S, 0})) g_compact = true;
     if (tab == 1) { cheats::DrawTab(S, kAccent, kDim); ImGui::End(); return; }
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     ImGui::SetNextItemWidth(-1);
@@ -299,29 +484,19 @@ static void Draw() {
         ImGui::PopFont(); ImGui::PopStyleColor(2);
         spawn |= ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
         if (spawn) {
-            const Entry& t = g_items[sel];
-            {
-                std::lock_guard<std::mutex> l(g_lock);
-                for (int k = 0; k < qty; k++) g_queue.push_back({t.path, dist, height, side + k * 4.0f});
-            }
-            g_recent.erase(std::remove(g_recent.begin(), g_recent.end(), t.path), g_recent.end());
-            g_recent.insert(g_recent.begin(), t.path);
-            if (g_recent.size() > 15) g_recent.pop_back();
-            toast = "Criando " + std::to_string(qty) + "x " + t.label;
-            toastUntil = (float)ImGui::GetTime() + 2.5f;
+            Enqueue(g_items[sel]);
         }
     } else if (cat == MELEE) ImGui::TextWrapped("Adicione os caminhos das armas em mm_spawner.asi.armas.txt (pasta scripts) e reinicie o jogo.");
     else ImGui::TextDisabled("Nada encontrado.");
     ImGui::EndChild();
     ImGui::End();
 
-    if (ImGui::GetTime() < toastUntil) {
-        ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y - 60 * S}, 0, {0.5f, 1});
-        ImGui::Begin("##toast", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-            ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing);
-        ImGui::TextColored(kAccent, "%s", toast.c_str());
-        ImGui::End();
-    }
+}
+
+static void Draw() {
+    if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) g_compact = !g_compact;
+    if (g_compact) DrawCompact(); else DrawFull();
+    DrawToast();
 }
 
 // ───────────── DirectX 11 / janela ─────────────
@@ -337,7 +512,7 @@ static LRESULT CALLBACK hkWndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         bool typing = g_open && ImGui::GetIO().WantTextInput;
         // "/" (US), "/" (ABNT2 = 0xC1), "/" do numérico ou F8
         bool key = wp == VK_F8 || (!typing && (wp == VK_OEM_2 || wp == 0xC1 || wp == VK_DIVIDE));
-        if (key || (g_open && wp == VK_ESCAPE)) { g_open = !g_open && key; return 0; }
+        if (key || (g_open && wp == VK_ESCAPE)) { bool was = g_open; g_open = !g_open && key; if (g_open && !was) { g_compact = true; g_view = 0; } return 0; }
     }
     if (!g_open && m == WM_KEYDOWN && !(lp & (1 << 30))) cheats::OnHotkey(wp);
     if (g_open) {
@@ -358,8 +533,9 @@ static HRESULT WINAPI hkPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
         ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr;
         const char* font = "C:\\Windows\\Fonts\\segoeui.ttf";
         if (GetFileAttributesA(font) != INVALID_FILE_ATTRIBUTES) {
-            io.Fonts->AddFontFromFileTTF(font, 18 * S);
-            g_big = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 26 * S);
+            static const ImWchar gl[] = {0x20, 0xFF, 0x2022, 0x2022, 0x2026, 0x2026, 0x2190, 0x2193, 0};
+            io.Fonts->AddFontFromFileTTF(font, 18 * S, nullptr, gl);
+            g_big = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 26 * S, nullptr, gl);
         }
         Theme();
         ImGui_ImplWin32_Init(d.OutputWindow);
